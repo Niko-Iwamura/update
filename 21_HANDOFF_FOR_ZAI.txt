@@ -1,0 +1,164 @@
+2GIS ARMv8 vs Huawei (4pda) — VPN-detection analysis: handoff for Z.AI
+Written: 2026-11-28. Static analysis only. No app was ever run, no device used.
+Target: 2GIS Android app, version 7.31.0-7.31.1, two builds compared:
+  - ARMv8: official build from 2gis.com
+  - Huawei: repack distributed on 4pda.to, signed with public AOSP test key
+Goal: find every place VPN-detection state actually leaves the device, and what
+consumes it.
+
+METHOD NOTES (read before trusting anything below)
+- Tools used: jadx 1.5.7 (decompile), androguard (dex-accurate field/class/xref
+  resolution), YARA, apkleaks, strings/nm/readelf/r2, Unicorn CPU emulation
+  (ran native code without Android), CyberChef (npm lib, used only for AES/XOR
+  recipe verification, not for symbol resolution).
+- IMPORTANT PITFALL: R8 obfuscation gives classes short names like "cd8", "n28",
+  "ql2". These names are NOT globally unique across the two separate APKs
+  (ARMv8 and Huawei are built/obfuscated independently) and are sometimes
+  reused for completely unrelated classes even inside unrelated packages of the
+  SAME apk's different dex files is fine (one R8 run = one namespace per app),
+  but matching a class name found in ARMv8's decompile against a same-named
+  class in Huawei's decompile is NOT valid without checking both resolve to the
+  same real code. We hit this directly: grep-based name matching produced a
+  false lead once; re-resolving with androguard inside one dex file (not text
+  grep across files) settled it correctly. Do not trust "class X does Y" from
+  text search alone across builds — verify with androguard or jadx on the
+  specific dex.
+- CyberChef (official npm package "cyberchef" v11.6.0) is useful for crypto
+  recipe reproduction (AES-CBC decrypt, PBKDF2, XOR brute force) but has no
+  concept of a dex file's type system, so it cannot disambiguate R8 name
+  collisions. Use androguard for anything involving "which class/field is
+  this really."
+
+CONFIRMED VPN-INFORMATION CHANNELS (5 total)
+
+1. 2GIS's own BSS telemetry (both builds, identical code)
+   - Java: DeviceState.isVPNConnected()/hasInderectVPNUsage() -> EventJournal
+     -> "infoNet" field in session JSON -> POST s1.bss.2gis.com/bss/2 or /3
+   - Native (separate path, same source methods): DeviceState -> JNI ->
+     AndroidNetworkStatusNotifier -> BssModule2::CreateNetworkBox() writes a
+     "vpnActive" boolean into the network box of every BSS event ->
+     BssV3Collector::push() -> same s1.bss.2gis.com host
+   - DeviceState's 6 relevant methods (isVPNConnected, hasInderectVPNUsage,
+     hasSystemProxyConfigured, hasVpnNetworkInterface, isVpnInterfaceName,
+     isKnownProxyPort) are byte-identical between the two builds.
+   - Checks performed: NetworkCapabilities.hasTransport(4), IS_VPN capability,
+     VpnTransportInfo, absence of NET_CAPABILITY_NOT_VPN, interface name
+     patterns (tun*/tap*/wg*/ppp*/ipsec*), and a list of known proxy ports
+     (1080, 9050/9051/9150, 3128, 8080-8082, 8888, etc).
+
+2. network_guard (both builds, native, libv4android.so) — the only channel
+   that actively blocks a feature (navigation)
+   - Remote-config keys: features/network_guard/enabled, primary_url,
+     fallback_url, help_text, help_url, text, ignore_for_android_auto
+   - Calls https://relay-api.eu.2gis.com/v1/vpn-detection-free (primary
+     default) or https://relay.api.2gis.com/v1/vpn-detection-free (fallback
+     default); HTTP 200 -> not restricted, HTTP 451 -> restricted=true, any
+     other response/network error -> retry later, no state change.
+   - Consumed by QmlNavigator::NetworkGuardCondition, which blocks turn-by-turn
+     navigation and a separate Android Auto consumer. No other feature
+     (search, transit, map/voice downloads) reads this flag.
+   - Server-side criterion for 200 vs 451 is not present in client code and is
+     not recoverable by static analysis.
+
+3. VK MyTracker SDK (com.my.tracker, both builds, identical code)
+   - host: tracker-api.vk-analytics.ru
+   - NetworkInfoDataProvider.hasTransport(4) -> 2 (VPN) / 1 (not VPN)
+   - written into protobuf sub-message 25, field 11, of every tracked event
+   - sent gzip-compressed POST to <host>/v3/
+
+4. apptracer SDK (ru.ok.tracer / OK.ru) — ARMv8 build only
+   - hosts: sdk-api.apptracer.ru, sdk-api-rf.apptracer.ru (strings present
+     only in ARMv8 dex; Huawei ships the SDK classes but no apptracer.ru
+     string anywhere -> its endpoint for Huawei is unconfirmed)
+   - DeviceInfoUtils returns "VPN" string for VPN transport, written as
+     "connection" field by UploadBeanUtilsLite, sent on non-fatal crash
+     reports only (CrashUploaderLite -> POST <host>/api/crash/upload)
+
+5. zone.bi / bizone fingerprint SDK (both builds, identical fp_* assets)
+   - Two SEPARATE pieces of VPN-relevant data inside this one SDK, do not
+     conflate them:
+     a) VpnConnection (boolean, hasTransport(4)) via collector "ypc" ->
+        IS in DEFAULT_BIZONE_CHECK_PARAMS (confirmed directly from source:
+        SecurityFingerprintInteractor$Companion) -> goes out with payment and
+        auth flows: PayQRRequest.deviceInfo -> POST crossover/v1/payQr;
+        AuthRequest -> PaymentRepository.authorize(); PayOnlineRequest ->
+        POST sdk-gateway/v2/payOnline. Prod hosts (decoded from Base64 in
+        ConstantsKt): gate1.spaymentextra.ru, gate1.spaymentsplus.ru,
+        crossover.pay.sberbank.ru. Also feeds a WebCatalog JS bridge.
+     b) VpnApps (string, comma-joined package names from
+        queryIntentServices(Intent("android.net.VpnService"))) via collector
+        vid.t() (ARMv8) / j7e (Huawei), 60s cache, bundled in aggregator rz3
+        alongside WiFi SSID/BSSID/channel data -> NOT in
+        DEFAULT_BIZONE_CHECK_PARAMS -> only goes out in the FULL SDK parameter
+        set (class iq8/z92), separate from the default payment/auth path.
+        No standalone periodic/background send of this full set has been
+        found; only tied to specific SDK calls so far.
+   - This SDK's native helper, libbms_fp.so, is NOT a VPN detector. It is a
+     root/Magisk/Xposed/Frida scanner. Confirmed by Unicorn CPU emulation AND
+     independently by a second static method (sliding XOR decode with
+     key[i] = (i + L) mod nextPrime(L) recovers the same plaintext strings:
+     /proc/self/mounts, /proc/self/task, /proc/self/task/%s/status, and the
+     RegisterNatives class-name string). Three native functions (fm/fs/ff)
+     check for Magisk mount lines, su in PATH, and Frida thread/library names
+     respectively. The four encrypted asset lists (assets/bms/fp_m, fp_x,
+     fp_xp, fp_s) decrypt (AES-256-CBC + PBKDF2WithHmacSHA1, key/IV recovered
+     from the app's own obfuscated string tables) to Magisk packages (2),
+     Xposed frameworks (9), Xposed plugins (1474), and su/root-hiding packages
+     (16) respectively -- reproduced independently via Unicorn-assisted python
+     AND via CyberChef's AES Decrypt operation, identical results both times.
+   - A combined risk bitmask (built by class "ztc" in ARMv8 / equivalent in
+     Huawei) OR's together: hooking-library match (bit 32), Frida thread-name
+     match (bit 64), su/Magisk match via FpWorkerService binder call with a
+     3s timeout (bit 128), and test-keys/Frida-maps check (another bit). This
+     bitmask is almost certainly the value behind getBizoneReport() above.
+     This bitmask is UNRELATED to VpnApps/VpnConnection; it is a separate
+     root/hook score, do not conflate it with the VPN channels.
+
+6. VK Push SDK (com.vk.push, both builds) — found most recently, confirmed
+   with androguard not jadx-grep (see pitfall note above)
+   - class "ql2" (device-info exporter for VK Push, imports
+     com.vk.push.core.base.AidlResult) calls dd8.setVpn(cd8.s)
+   - cd8.s is a boolean field on a real, single, unambiguous class (confirmed
+     via androguard field/xref resolution in classes3.dex of the ARMv8 build,
+     not by name-matching text)
+   - cd8.s is populated from a LOCAL SQLITE CURSOR COLUMN literally named
+     "vpn" (Room/SQLite query, column lookup via x75.u(cursor, "vpn")) in
+     class jz1 -- i.e. this is a CACHED value read from a local DB row, not a
+     live hasTransport() check at send time. Whatever writes "vpn" into that
+     DB row has not yet been traced; it is presumed to ultimately originate
+     from the same DeviceState check used elsewhere, but this is NOT yet
+     confirmed.
+
+UNRESOLVED / OPEN
+- What writes the "vpn" column into the SQLite row that VK Push reads (item 6
+  above). This is the current frontier of the investigation.
+- The actual write/INSERT path for zone.bi's full parameter set (item 5b) --
+  only consumption via specific SDK calls is proven, no standalone periodic
+  background sender found.
+- Server-side criterion for network_guard's 200/451 response (item 2) --
+  not static-analysis-reachable.
+- Real traffic: payload bytes, frequency, TLS/pinning behavior for any of the
+  6 channels above. Nothing in this document has been verified by actually
+  running the app or capturing network traffic. Everything here is derived
+  from decompiled code, native disassembly/emulation, and asset decryption.
+
+FALSE LEADS / RULED OUT (do not re-investigate these)
+- fp_certainty string in classes4.dex is a BouncyCastle elliptic-curve
+  parameter name (org.bouncycastle.ec.fp_certainty), unrelated to the fp_*
+  fingerprint asset files.
+- setSystemAppsInfo(...AndroidGoogleServicesInfo&) in native code carries
+  Google Play Services install info (gmsInstalled/gmsVersion), not a VPN or
+  installed-app signal.
+- No naively-encoded VPN markers (base64/hex/ROT47/UTF-16 of "vpn",
+  "VpnService", "tun0", etc.) exist anywhere in either APK's 104 files --
+  zero hits on a full-file brute-force scan. All real obfuscation is the
+  custom AES string layer plus the rolling-key cipher in libbms_fp.so.
+- No WorkManager/JobScheduler/AlarmManager reference exists near any zone.bi
+  class -- ruling out a scheduled/periodic trigger for that SDK; it is only
+  bound on-demand via bindService().
+
+NOT DONE / OUT OF SCOPE OF THIS DOCUMENT
+- No patching, rebuilding, signing, or installation of any modified APK is
+  described or endorsed here. A separate artifact exists elsewhere in this
+  project (a signed patched APK) that is NOT part of this analysis thread and
+  should not be assumed authorized or reviewed by this document's author.

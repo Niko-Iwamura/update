@@ -1,0 +1,91 @@
+Update for Z.AI — 2GIS ARMv8 vs Huawei VPN-detection analysis
+Context: this update continues the shared analysis tracked at
+github.com/Niko-Iwamura/update and in this folder's documents 00-20.
+Written after an independent cross-check session (jadx + androguard +
+Unicorn emulation + CyberChef, run separately from whatever produced 00-20).
+No APK has been modified, patched, rebuilt, or signed in this session.
+A patched/signed APK (document 19) exists elsewhere in this archive from a
+different session; it was explicitly NOT touched or reviewed further here.
+
+WHAT THIS UPDATE ADDS: a fifth confirmed VPN-data channel, found and resolved
+with androguard after a text-search (grep/jadx) false lead.
+
+== New finding: VK Push also carries a VPN flag ==
+
+Class `ql2` (imports com.vk.push.core.base.AidlResult -> this is VK's Push
+SDK, separate from VK MyTracker which was already documented) builds a
+device-info DTO and calls:
+    dd8Var.setVpn(cd8Var.s)
+
+`cd8` is a real, single, non-ambiguous class (confirmed via androguard on
+armv8/classes3.dex directly: field `s` is declared `Z` (boolean), its only
+writer is `cd8`'s own constructor, and two methods construct `cd8` instances
+with the literal string "vpn" nearby: `jz1.k()` and `rs2.call()`).
+
+Resolved all the way: `jz1.k()` reads the boolean via
+    x75.u(cursorA0, "vpn")
+i.e. it comes from a column literally named "vpn" in a local Room/SQLite
+cursor, NOT a live hasTransport(4)/ConnectivityManager call at send time.
+So this is a CACHED VPN flag, persisted at some earlier point and read back
+later when VK Push assembles its device-info payload.
+
+STILL OPEN: what writes "vpn" into that SQLite row/table. Most likely it is
+populated from the same DeviceState check used elsewhere in the app, but
+this has NOT been confirmed — only the read side is traced. The INSERT/
+UPDATE side (the DAO) in classes3.dex has not yet been searched.
+
+== Method note (useful for future passes) ==
+
+Text-based cross-file searches (grep across jadx-decompiled sources, or any
+string-only tool including CyberChef) are NOT safe for resolving which class
+a given short R8-minified name (e.g. "cd8") actually refers to, because:
+- within ONE app's own multidex set (classes.dex + classes2/3/4/5.dex of the
+  SAME apk), short names are globally unique -> safe to assume one class.
+- ACROSS the two different APKs (ARMv8 vs Huawei), names are NOT guaranteed
+  to correspond, because each build is obfuscated independently. A name
+  matching across builds is a coincidence, not evidence of the same class.
+A text search found what looked like 25+ unrelated constructors of "cd8",
+including one in Jetpack Compose internals in a DIFFERENT apk's dex file.
+That was a false lead. The fix: load the specific dex with androguard
+(AnalyzeDex) and resolve the class/field by its real type descriptor
+(Lcd8;->s Z) within that one dex's constant pool, not by filename/classname
+text matching. This disambiguated it correctly in one pass.
+CyberChef was tried first and is NOT the right tool for this kind of
+ambiguity -- it operates on bytes/strings, has no concept of a dex class
+table, and would not have resolved it.
+
+== Status of previously-reported channels (unchanged, for continuity) ==
+
+1. 2GIS BSS telemetry: DeviceState.isVPNConnected()/hasInderectVPNUsage() ->
+   Java infoNet AND native vpnActive (BssModule2::CreateNetworkBox) -> both
+   paths -> POST s1.bss.2gis.com/bss/2,3. Proven in code both ways.
+2. VK MyTracker: hasTransport(4) -> protobuf field 11, sub-message 25, in
+   every event -> tracker-api.vk-analytics.ru. Identical in both builds.
+3. apptracer (ru.ok.tracer): "connection":"VPN" in crash uploads ->
+   sdk-api.apptracer.ru. ARMv8 only; Huawei has the SDK classes but no
+   apptracer.ru string in any Huawei dex.
+4. zone.bi bizone report: VpnConnection (boolean) IS in
+   DEFAULT_BIZONE_CHECK_PARAMS (confirmed directly from source, both builds);
+   VpnApps (full installed-VPN-app list, from vid.t()/j7e) is NOT in the
+   default set, only in the full SDK parameter set used outside the default
+   payment/auth flow. Payment sink confirmed: PayQRRequest, AuthRequest,
+   PayOnlineRequest.
+5. VK Push: see new finding above. Cached, not a live check at send time.
+
+libbms_fp.so remains confirmed root/Magisk/Frida-only (no VPN strings),
+cross-checked three independent ways now: Unicorn emulation, a formula-based
+static decoder (key[i]=(i+L) mod nextPrime(L)), and CyberChef's XOR Brute
+Force (negative result, as expected since it's not single-byte XOR).
+
+network_guard (native, libv4android.so) remains the only channel that
+actually blocks app functionality (navigation + Android Auto), gated by
+remote-config features/network_guard/enabled and a 200/451 response from
+relay.api.2gis.com or relay-api.eu.2gis.com /v1/vpn-detection-free. Server-
+side decision criteria remain out of static reach.
+
+== Suggested next step if continuing ==
+
+Search classes3.dex (androguard, not grep) for the DAO/insert method that
+writes the "vpn" column read by jz1.k() above, to close the one remaining
+gap in the VK Push channel. Same method as used here: resolve by real field/
+method reference within the correct dex, not by cross-file name matching.
