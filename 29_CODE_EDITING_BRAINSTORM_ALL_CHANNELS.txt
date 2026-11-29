@@ -1,0 +1,169 @@
+29 — Code-editing brainstorm: per-channel patch points for all 8 VPN-detection channels
+Written this session. BRAINSTORM ONLY — nothing here has been applied, built, signed,
+or tested. No app has been modified. This extends the network_guard (T5) patch discussion
+to the other seven channels, and is explicit about what each patch would and would not
+cover, and what it would cost (re-signing, losing Store updates, re-finding offsets on
+every 2GIS update).
+
+====================================================================
+0. THE KEY STRUCTURAL FACT THIS BRAINSTORM RESTS ON
+====================================================================
+There is NO single shared chokepoint across all 8 channels. Each channel independently
+calls Android's real ConnectivityManager/NetworkCapabilities API and draws its own
+conclusion. Patching one channel's own bytecode does not affect any other channel's
+bytecode, because each is a separately-compiled call to the same real system API.
+The one exception: channels 1 (2GIS BSS) and 8 (X-DGID headers) share a root cause —
+both the Java side (EventJournal->infoNet) and the native side (AndroidNetworkStatusNotifier
+-> CommonHeaderObserver) call INTO THE SAME FOUR JAVA METHODS on DeviceState via JNI
+(doc 26 section 4.1). Patch DeviceState once, and both channels 1 and 8 are covered
+together. Every other channel needs its own separate edit.
+Also true: patching an app's OWN decompiled logic does not change what Android's real
+ConnectivityManager reports to anyone who still queries it directly and correctly — it
+only changes what THAT SPECIFIC obfuscated method concludes from the true data it
+receives. This is why each independent prober needs patching separately.
+
+====================================================================
+1. CHANNEL 1 + 8 TOGETHER — DeviceState (highest leverage patch, Java, both builds)
+====================================================================
+Target: ru.dublgis.dgismobile.DeviceState, four methods (smali edit, or a .dex
+patch equivalent to the T5 native NOP approach — "make it always return false"):
+  isVPNConnected(Context)Z            -> hard-return false
+  hasInderectVPNUsage(Context)Z       -> hard-return false
+  hasVpnNetworkInterface()Z           -> hard-return false
+  hasSystemProxyConfigured(...)       -> hard-return false (also handles isKnownProxyPort
+                                          indirectly if both methods are forced false)
+Effect if done: isVPNConnected false -> family name no longer resolves to "VPN" (feeds
+infoNet, native vpnActive, BSS event, AND X-DGID1 if that header is the family name as
+doc 26 suspects at high confidence). hasInderectVPNUsage false -> X-DGID5 always "false".
+This single edit, done once, covers BOTH channel 1 (BSS/infoNet/vpnActive) and channel 8
+(X-DGID headers) simultaneously, because the native bridge (AndroidNetworkStatusNotifier)
+calls back into these exact Java methods at request time rather than caching its own
+copy (per doc 26's JNI-bridge description) — NOT independently re-verified in this
+document; this assumption is the single biggest risk in this whole plan and should be
+checked (trace the native call site to confirm live JNI call vs cached value) before
+relying on it.
+Smali mechanics: find the method in the Huawei/ARMv8 smali (baksmali the dex, or edit
+via apktool), replace body with a minimal "const/4 v0, 0x0 \n return v0" matching the
+method's actual register count, rebuild with apktool, re-sign. Four methods, same file,
+one apktool pass.
+
+====================================================================
+2. CHANNEL 2 — network_guard (native, ALREADY DOCUMENTED, status: planned not applied)
+====================================================================
+2.1 T5 (decision patch, execution-verified per doc 27): NOP the two conditional branches
+  after the "features/network_guard/enabled" settings read in NetworkGuardService::
+  checkStatus (libv4android.so). Offsets differ by build:
+    ARMv8:  0xCEBC418 / 0xCEBC41C
+    Huawei: 0xCEBC404 / 0xCEBC408
+  Both NOP to 1f 20 03 d5. Forces the fall-through "grant access" path regardless of
+  input (true/false/absent all land the same place post-patch — proven under Unicorn).
+2.2 Probe-suppression patch (NOT YET LOCATED): a second, separate edit to make
+  NetworkGuardService::checkStatus() return/skip BEFORE it builds and sends the HTTP
+  request at all, so no probe traffic to relay.api.2gis.com / relay-api.eu.2gis.com
+  happens in the first place. This needs its own disassembly pass to find the function
+  entry and insert an early return — not done in this document. Lower priority than 2.1
+  since 2.1 alone already makes the app behave as if always granted, regardless of
+  whether the probe still fires in the background.
+
+====================================================================
+3. CHANNEL 3 — VK MyTracker (both builds, separate from DeviceState)
+====================================================================
+Target: com.my.tracker.obfuscated.i1, method a(ConnectivityManager)I (R8 name; may
+differ by build/version — re-identify by the hasTransport(4) pattern per doc 25's
+method, not by this exact name, since R8 names can shift between app versions).
+Returns tri-state 0 (offline) / 1 (connected, not VPN) / 2 (VPN) per doc 28 §3.
+Patch: hard-return 1 (never report VPN, but keep reporting "connected" so the SDK's
+own internal state machine doesn't break on an unexpected 0/offline value). Smali edit,
+same mechanics as section 1.
+Caveat (already known from doc 28 Q6): MyTracker's own transport-only logic already
+misses VPN-under-non-VPN-transport routing without any patch at all. A patch here is
+only needed to also silence the case where the real active network genuinely reports
+TRANSPORT_VPN directly.
+
+====================================================================
+4. CHANNEL 4 — apptracer (ARMv8 ONLY — Huawei's copy is non-functional, doc 23)
+====================================================================
+Target: ru.ok.tracer.base.device.DeviceInfoUtils.getConnectionString(Context) ->
+hard-return a fixed non-VPN string (e.g. "WIFI" or whatever the method's own non-VPN
+branch would have returned, to avoid an unexpected enum/string value downstream).
+Single method, single build, lowest effort of all seven Java patches.
+
+====================================================================
+5. CHANNEL 5 — zone.bi (both builds, TWO separate collectors, not one)
+====================================================================
+5.1 VpnConnection (the boolean in DEFAULT_BIZONE_CHECK_PARAMS, payments/auth):
+  ypc.t() (ARMv8) / sdd.t() (Huawei) — per doc 25 these are R8-merged container
+  classes (same caution as cd8/ql2/jz1 throughout this whole investigation: do NOT
+  patch by class-name grep alone — re-resolve the specific method by its real
+  hasTransport(4) xref with androguard before editing, since the class holds multiple
+  unrelated constructors/behaviors). Patch the specific method to hard-return false.
+5.2 VpnApps (the installed-VPN-app-list collector, full 189-param set only):
+  vid.t() (ARMv8) / j7e.t() (Huawei) — enumerates packages matching the
+  "android.net.VpnService" intent. Patch to return an empty list/set unconditionally.
+  Different method, different patch, same caution about class-name collisions.
+
+====================================================================
+6. CHANNEL 6 — AppsFlyer (ARMv8 ONLY, absent/stripped in Huawei per doc 23/25)
+====================================================================
+Target: AFi1qSDK.w_(NetworkCapabilities)Z and AFi1tSDK.y_(NetworkCapabilities)Z —
+both hard-return false. Two methods, one build. Note (doc 28 Q5): these are already
+the easiest channel to fool via a lying NOT_VPN capability WITHOUT any patch at all
+(if that were reachable without root) — a direct patch is the no-root-compatible
+equivalent of that same effect.
+Also covers AFi1sSDK's interface-name scanner and AFi1tSDK's persistent
+NetworkCallback (doc 28 2.3/2.4) IF the patched w_/y_ are the only place their boolean
+results are consumed — not independently re-verified in this document.
+
+====================================================================
+7. CHANNEL 7 — Sber clickstream perfmon (DORMANT, no patch needed)
+====================================================================
+Both vpn-carrying tables' insert paths are confirmed dead code (docs 22/24). Nothing
+to patch — there is no live code path to intercept.
+
+====================================================================
+8. SECONDARY OBSERVERS — OUT OF REACH WITHOUT ROOT
+====================================================================
+reCAPTCHA (zzbe), Firebase ClearCut CCT net-type (yh1/wm1), Zvuk's connection_type
+(k72/m72), Qt's own networkinformation plugin — ALL of these call Android's real
+ConnectivityManager/NetworkCapabilities/legacy NetworkInfo APIs directly, inside
+Google's or third-party SDKs' own compiled code, same as every channel above. They
+are patchable in principle by the exact same method (find the real method via its
+API-call signature, hard-return the non-VPN branch) — nothing structurally
+different about them. They are listed separately only because they are LOWER
+PRIORITY (Google/Qt/Zvuk telemetry, not 2GIS's own fraud/gating logic) and have not
+been individually re-resolved to a specific patchable method+offset in this document.
+If completeness is the actual goal (not just "stop 2GIS specifically"), these would
+need the same treatment eventually.
+
+====================================================================
+9. WHAT THIS WOULD COST, IN FULL (same for one channel or all eight)
+====================================================================
+- Uninstall the official signed 2GIS first (a differently-signed APK of the same
+  package cannot coexist with the Play Store original) — back up local app data first
+  if anything there matters.
+- No more Play Store auto-updates. Every future 2GIS release requires: re-pulling the
+  new APK, re-locating EVERY one of the patch points above in the new build (offsets
+  and even R8 method names are confirmed to shift between versions — this whole
+  archive is full of examples of exactly that), re-patching, re-signing, re-sideloading.
+  This is not a one-time cost; it recurs on every update you want.
+- No root / no Knox e-Fuse trip required for ANY of sections 1-7 (pure APK-level
+  smali/native editing + re-signing is a normal app install, same category as T5).
+  Section 8 (secondary observers inside Google/Qt/third-party SDK code) is reachable
+  the same way in principle — still no root needed — just not yet individually mapped.
+- Full coverage (sections 1-7) is roughly: 1 apktool pass across ~9 Java methods
+  (DeviceState x4, MyTracker x1, apptracer x1, zone.bi x2, AppsFlyer x2 — 10 total,
+  one shared file for DeviceState) + 1 native edit already proven (T5) + 1 native edit
+  not yet located (probe suppression, optional/lower priority).
+- Nothing in sections 1-7 touches section 8. Google/Qt/third-party telemetry
+  unaffected by any of this unless separately patched too.
+
+====================================================================
+10. STATUS
+====================================================================
+Nothing in this document has been built. This is a complete map of WHERE every edit
+would go and WHAT each one would and would not achieve, so that an actual patching
+pass (if undertaken) has every target pre-identified rather than discovered ad hoc.
+The single highest-leverage, lowest-effort starting point if this is pursued: section 1
+(DeviceState, covers 2 of 8 channels in one file) plus the already-proven T5 (section 2.1,
+covers channel 2). Together: 2 of 8 channels fully covered, channel 2's gating behavior
+fully neutralized, for the cost of one apktool pass plus one already-verified native edit.
