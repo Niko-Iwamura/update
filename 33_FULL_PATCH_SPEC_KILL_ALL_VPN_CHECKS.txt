@@ -1,0 +1,219 @@
+33 — Full patch specification: kill every VPN-detection channel (all 8)
+Written this session. Consolidates docs 29-32 + 32_RECHECK_FINDINGS into one
+goal-oriented spec: "make every VPN checker in the app report not-VPN /
+not-blocked, unconditionally." BRAINSTORM/SPECIFICATION ONLY. Nothing in
+this document has been applied, built, signed, or tested on a device.
+Every offset below has been independently verified at least twice, by two
+different methods (manual byte-dump + androguard method-identity resolution
+in this session, and a separate independent recheck in 32_RECHECK_FINDINGS),
+with full agreement. Where a figure is unverified or depends on a check not
+yet done, it is marked explicitly.
+
+====================================================================
+0. THE 8 CHANNELS, ONE-LINE EACH
+====================================================================
+1. 2GIS own BSS telemetry (Java infoNet + native vpnActive) — both builds
+2. network_guard (server-gated navigation/Android Auto block) — both builds
+3. VK MyTracker (protobuf field 11, every event) — both builds
+4. apptracer crash reports — ARMv8 only (Huawei's native lib is non-functional,
+   see doc 23 — nothing to patch there, it's already dead)
+5. zone.bi bizone report: VpnConnection (payment/auth) + VpnApps (full set,
+   separate collector) — both builds, TWO separate patch points
+6. AppsFlyer internal VPN check — ARMv8 only (absent/stripped in Huawei)
+7. Sber clickstream perfmon — DORMANT, confirmed dead code, nothing to patch
+8. X-DGID HTTP headers on every native API request — both builds, same root
+   cause as channel 1 (shares the DeviceState patch, see section 1)
+Secondary/optional (Google/Qt/third-party telemetry, not gating anything):
+reCAPTCHA, Firebase ClearCut CCT, Zvuk connection-type string.
+
+====================================================================
+1. HIGHEST-LEVERAGE PATCH — DeviceState (covers channels 1 AND 8 together)
+====================================================================
+Class: Lru/dublgis/dgismobile/DeviceState; — both builds, classes4.dex
+Confirmed (this session, via androguard method-identity resolution, not just
+byte-offset trust): the native bridge (AndroidNetworkStatusNotifier) calls
+these same four Java methods live via JNI on every refresh — no independent
+native copy of the logic exists. Patching these four Java methods therefore
+also neutralizes the X-DGID header channel (8), not just BSS (1).
+
+  Method                        Build    insns offset   first bytes (verified)
+  isVPNConnected()Z              ARMv8    0x26C104       1a 00 bd 21
+  hasInderectVPNUsage()Z          ARMv8    0x26B800       1a 00 bd 21
+  hasVpnNetworkInterface()Z      ARMv8    0x26BC68       1a 00 bd 21
+  hasSystemProxyConfigured(...)Z ARMv8    0x26B9A4       1a 00 bd 21
+  isVPNConnected()Z              Huawei   0xD90E84       1a 00 c0 33
+  hasInderectVPNUsage()Z          Huawei   0xD9048C       1a 00 c0 33
+  (hasVpnNetworkInterface / hasSystemProxyConfigured not re-verified for
+   Huawei in this session specifically — same class, same method set exists
+   per doc 25/26's sweep; confirm insns offset before patching Huawei's
+   other two methods the same way as the two confirmed above.)
+
+PATCH METHOD: hard-return false. Standard pattern for a boolean-returning
+method: overwrite method body with "const/4 v0, #0" (2 bytes: 12 0X where X
+is the register, typically the first local register) + "return v0" (2
+bytes: 0F 0X), padding with nop (00 00) if the original insns_size (in
+16-bit code units) is larger than 2. BEFORE PATCHING: confirm each method's
+registers_size and outs/ins layout from its code_item header (16 bytes
+immediately before the insns offsets above) to pick a register number that
+is valid for that specific method's frame — do not assume v0 blindly for
+every method without this check. This check has NOT been independently done
+in this document; it is the one remaining step before these four (six,
+counting Huawei's other two) edits are fully patch-ready.
+
+====================================================================
+2. network_guard — TWO edits, both native, both execution-verified (doc 27)
+====================================================================
+2.1 T5 — decision patch (makes the result ALWAYS "not blocked" regardless of
+  server response, including a real 451):
+    ARMv8:  0x0CEBC418: a0 16 40 36 -> 1f 20 03 d5
+            0x0CEBC41C: 80 16 00 37 -> 1f 20 03 d5
+    Huawei: 0x0CEBC404: a0 16 40 36 -> 1f 20 03 d5
+            0x0CEBC408: 80 16 00 37 -> 1f 20 03 d5
+  (both NOP the conditional branches in NetworkGuardService::checkStatus;
+  confirmed byte-exact in this session via direct xxd against libv4android.so)
+2.2 Probe-suppression patch (stops the HTTP request from ever being sent,
+  so no probe traffic/IP logging happens at all — independent of 2.1,
+  apply both together):
+    ARMv8:  0x0CEBD60C: fd 7b ba a9 -> c0 03 5f d6
+    Huawei: 0x0CEBD5F8: fd 7b ba a9 -> c0 03 5f d6
+  (replaces the function's stp x29,x30 prologue with an immediate ret;
+  confirmed byte-exact in this session)
+Both of these together fully neutralize channel 2: no network call, and
+even if one somehow still occurred, its result would be ignored.
+
+====================================================================
+3. VK MyTracker (channel 3, both builds)
+====================================================================
+Target: Lcom/my/tracker/obfuscated/i1; method a(ConnectivityManager)I (and
+its second overload a(NetworkInfo)I — both present, both found in sweeps).
+  Overload                          Build   insns offset    first bytes
+  a(ConnectivityManager)I            ARMv8   (resolve via androguard;         12 01 6e 10
+                                              code_off confirmed this session,
+                                              see earlier verification)
+  a(NetworkInfo)I                    ARMv8   0x7519FC                        38 01 10 00
+R8 names (i1, a) are expected to shift between app versions — re-identify by
+the hasTransport(4) bytecode pattern (doc 25's method), not by trusting
+these exact names on a future build.
+PATCH: hard-return 1 (int, meaning "connected, not VPN" — NOT 0/offline,
+to avoid breaking the SDK's own internal state machine on an unexpected
+value). Same registers_size caution as section 1.
+
+====================================================================
+4. apptracer (channel 4 — ARMv8 ONLY; Huawei's copy is already non-
+   functional per doc 23, nothing to patch there)
+====================================================================
+Target: Lru/ok/tracer/base/device/DeviceInfoUtils; getConnectionString(...)
+  Literal-byte alternative site (verified+corrected this session, off-by-one
+  fixed): ARMv8 classes4.dex 0x2E9EA7 (EDIT HERE, not 0x2E9EA6) — byte
+  0x42 -> 0x62. This flips the TRANSPORT_VPN constant (4) check target to a
+  harmless value (6), same technique as the other literal sites below.
+Alternative: hard-return a fixed non-VPN string from the whole method if a
+full-method patch is preferred over the single-byte flip.
+
+====================================================================
+5. zone.bi (channel 5, both builds, TWO SEPARATE collectors)
+====================================================================
+5.1 VpnConnection (boolean, default payment/auth parameter set):
+  Lypc;->t() (ARMv8) / Lsdd;->t() (Huawei) — CAUTION: these are R8-merged
+  container classes (same risk category as cd8/ql2/jz1 throughout this
+  archive) — re-resolve the SPECIFIC method by its real hasTransport(4)
+  xref via androguard before editing on any future build; do not trust the
+  class name alone.
+  Literal-byte site (verified+corrected this session, off-by-one fixed):
+    ARMv8:  classes4.dex 0x1B2897 (EDIT HERE) — byte 0x40 -> 0x60
+    Huawei: classes.dex  0xCA26EB (EDIT HERE) — byte 0x40 -> 0x60
+5.2 VpnApps (installed-VPN-app-list collector, full 189-param SDK set only,
+  not the default payment set):
+  Lvid;->t() (ARMv8) / Lj7e;->t() (Huawei) — confirmed this session: the
+  const-string reference at insns+0xD4 resolves to the literal string
+  "android.net.VpnService" in BOTH builds (independently verified via
+  direct string-pool index resolution, not just offset trust):
+    ARMv8:  classes.dex insns 0x781E90 (+0xD4 = 0x781F64, string idx 0x9D26)
+    Huawei: classes.dex insns 0xB29A30 (+0xD4 = 0xB29B04, string idx 0x8003)
+  PATCH: this collector returns a List/Set of installed VPN-app package
+  names. Full neutralization needs a method-body hard-return of an empty
+  collection, not a literal-byte flip (there is no single boolean/constant
+  to flip here — it is a real enumeration loop over queryIntentServices
+  results). This requires more care than the other targets: confirm the
+  method's return type handling (empty ArrayList vs null — prefer empty
+  collection to avoid an NPE downstream) before patching.
+
+====================================================================
+6. AppsFlyer (channel 6 — ARMv8 ONLY, absent in Huawei)
+====================================================================
+Targets: Lcom/appsflyer/internal/AFi1qSDK;->w_(NetworkCapabilities)Z and
+  Lcom/appsflyer/internal/AFi1tSDK;->y_(NetworkCapabilities)Z
+  Hard-return insns offsets (verified this session, byte-exact AND by real
+  method-identity resolution via androguard):
+    w_: 0x6D08CC — first bytes 12 00 38 02
+    y_: 0x6D0BD4 — first bytes 12 00 38 02
+  Literal-byte alternative sites (verified+corrected, off-by-one fixed):
+    w_ alt: 0x6D08D3 (EDIT HERE) — byte 0x41 -> 0x61
+    y_ alt: 0x6D0BDB (EDIT HERE) — byte 0x41 -> 0x61
+Covers the persistent NetworkCallback and the interface-name scanner too —
+confirmed this round (per 32_RECHECK) that neither has an independent check
+of its own; both route through these same two methods' results.
+
+====================================================================
+7. Sber clickstream perfmon (channel 7) — NO PATCH NEEDED
+====================================================================
+Both vpn-carrying tables' insert paths are confirmed dead code (docs 22/24).
+There is no live code path to intercept. Listed for completeness only.
+
+====================================================================
+8. SECONDARY / OPTIONAL (not gating anything, Google/third-party telemetry)
+====================================================================
+8.1 reCAPTCHA (Lzzbe;->zza, both builds) — literal-byte site (corrected):
+    ARMv8:  classes2.dex 0x4DA749 (EDIT HERE) — byte 0x42 -> 0x62
+    Huawei: classes2.dex 0x9D9139 (EDIT HERE) — byte 0x42 -> 0x62
+8.2 Zvuk connection-type string (Lk72;->b ARMv8 / Lm72;->o Huawei):
+    ARMv8:  classes3.dex 0x4473C5 (EDIT HERE) — byte 0x47 -> 0x67
+    Huawei: classes3.dex 0xB01E59 (EDIT HERE) — byte 0x47 -> 0x67
+8.3 Firebase ClearCut CCT net-type (Lyh1;->a / Lwm1;->a) — optional, 8-byte
+  patch, resolved this round by the independent recheck (correcting an
+  earlier assumption that net-type was the string "VPN" — it is actually
+  the stringified integer "17"):
+    ARMv8:  classes.dex insns+0xF6 = 0x27F9F2
+            orig: 6e 10 3c 0f 00 00 0a 02
+            new:  12 12 00 00 00 00 00 00
+    Huawei: classes.dex insns+0xF6 = 0xD443E2
+            orig: 6e 10 c0 0e 00 00 0a 02
+            new:  12 12 00 00 00 00 00 00
+  Effect: net-type always reports "1" (WIFI) whenever any network is
+  active; "-1" (no network) path untouched.
+
+====================================================================
+9. SUMMARY TABLE — minimal set if you only want gating behavior stopped
+   vs full set if the goal is "no VPN detector works at all"
+====================================================================
+MINIMAL (stops network_guard from ever blocking anything): section 2 only.
+  2 native edits, both builds. No Java/dex changes needed at all.
+
+FULL COVERAGE OF ALL 8 CHANNELS (this document's stated goal): sections
+  1 through 6 (7 needs nothing, 8 is optional/Google-side). Count:
+  - Native edits: 4 total (2.1 x2 builds, 2.2 x2 builds)
+  - Dex hard-return/collection edits: DeviceState x4-6 (both builds),
+    MyTracker x2 (both overloads, at least ARMv8 confirmed), AppsFlyer x2
+    (ARMv8 only), zone.bi VpnApps x1-2 (both builds, needs the more careful
+    collection-return treatment from 5.2) = roughly 10-14 method edits
+    across both builds depending on exact Huawei DeviceState confirmation
+  - Dex literal-byte edits (simpler alternative style, same coverage):
+    zone.bi VpnConnection x2, apptracer x1, AppsFlyer-alt x2,
+    MyTracker-alt x1 = 6 single-byte edits
+  - Optional secondary: reCAPTCHA x2, Zvuk x2, Firebase CCT x2 = 6 more
+    edits if going for full completeness including non-gating telemetry
+
+====================================================================
+10. WHAT THIS DOCUMENT DOES NOT RESOLVE
+====================================================================
+- Huawei's hasVpnNetworkInterface/hasSystemProxyConfigured insns offsets
+  (section 1) — not individually re-confirmed in this exact document,
+  though covered by prior sweeps; verify before patching Huawei specifically.
+- registers_size/frame-layout check for every hard-return target, needed to
+  pick a safe register number per method before writing the replacement
+  bytecode (flagged explicitly in section 1 and applies to sections 3, 6).
+- zone.bi's VpnApps collector (5.2) needs a collection-return patch, not a
+  simple scalar hard-return — more involved than every other edit in this
+  document and not fully specified here.
+- Actual apktool rebuild, re-signing, and device testing — none of this has
+  been done. This is a specification only, same status as docs 29-32.
